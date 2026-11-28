@@ -20,6 +20,22 @@ from src.services.ms3_client import MS3Client
 
 from src.main import app  # noqa: E402  (se importa tras definir el router)
 
+PUBLIC_DOCUMENT_FIELDS = {
+    "id",
+    "filename",
+    "checksum",
+    "size_bytes",
+    "status",
+    "content",
+    "page_count",
+    "error_message",
+    "created_at",
+    "updated_at",
+}
+TECHNICAL_PUBLIC_ERROR = (
+    "No se pudo completar el procesamiento debido a un problema técnico del servicio."
+)
+
 
 def _make_mock_client(handler) -> MS3Client:
     settings = Settings(MS3_URL="http://mockserver:8000", MS3_TIMEOUT=25)
@@ -141,6 +157,7 @@ def test_post_duplicate_preserves_async_receipt(
         )
 
     assert response.status_code == 200
+    assert response.history == []
     assert response.content == upstream_body
     assert response.json() == ticket
     assert set(response.json()) == {
@@ -194,6 +211,223 @@ def test_get_collection_returns_200(monkeypatch: pytest.MonkeyPatch):
     assert response.status_code == 200
     assert response.json() == [{"id": "1"}]
     assert captured["path"] == "/documents"
+
+
+@pytest.mark.parametrize(
+    ("document_status", "content", "page_count", "error_message"),
+    [
+        ("uploading", None, None, None),
+        ("pending", None, None, None),
+        ("processing", None, None, None),
+        ("completed", "Texto extraído", 2, None),
+        ("failed", None, None, TECHNICAL_PUBLIC_ERROR),
+        ("legacy-paused", None, None, None),
+    ],
+)
+def test_get_document_preserves_public_representation(
+    monkeypatch: pytest.MonkeyPatch,
+    document_status: str,
+    content: str | None,
+    page_count: int | None,
+    error_message: str | None,
+):
+    document = {
+        "id": "507f1f77bcf86cd799439011",
+        "filename": "original.pdf",
+        "checksum": "a" * 64,
+        "size_bytes": 1234,
+        "status": document_status,
+        "content": content,
+        "page_count": page_count,
+        "error_message": error_message,
+        "created_at": "2026-11-28T12:00:00Z",
+        "updated_at": "2026-11-28T12:01:00Z",
+    }
+    upstream_body = json.dumps(document, separators=(",", ":")).encode()
+    captured = {"count": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["count"] += 1
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        return httpx.Response(
+            200,
+            content=upstream_body,
+            headers={"Content-Type": "application/json"},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app, follow_redirects=False) as tc:
+        response = tc.get(f"/documents/{document['id']}")
+
+    assert response.status_code == 200
+    assert response.history == []
+    assert response.content == upstream_body
+    assert response.json() == document
+    assert set(response.json()) == PUBLIC_DOCUMENT_FIELDS
+    assert response.json()["created_at"].endswith("Z")
+    assert response.json()["updated_at"].endswith("Z")
+    assert response.headers["content-type"] == "application/json"
+    assert captured == {
+        "count": 1,
+        "method": "GET",
+        "path": f"/documents/{document['id']}",
+    }
+
+
+def test_get_collection_preserves_public_documents_and_order(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    documents = [
+        {
+            "id": f"507f1f77bcf86cd79943901{index}",
+            "filename": f"{document_status}.pdf",
+            "checksum": str(index) * 64,
+            "size_bytes": 100 + index,
+            "status": document_status,
+            "content": content,
+            "page_count": page_count,
+            "error_message": error_message,
+            "created_at": "2026-11-28T12:00:00Z",
+            "updated_at": "2026-11-28T12:01:00Z",
+        }
+        for index, (document_status, content, page_count, error_message) in enumerate(
+            [
+                ("uploading", None, None, None),
+                ("pending", None, None, None),
+                ("processing", None, None, None),
+                ("completed", "Texto extraído", 2, None),
+                ("failed", None, None, TECHNICAL_PUBLIC_ERROR),
+                ("legacy-paused", None, None, None),
+            ],
+            start=1,
+        )
+    ]
+    upstream_body = json.dumps(documents, separators=(",", ":")).encode()
+    captured = {"count": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["count"] += 1
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        return httpx.Response(
+            200,
+            content=upstream_body,
+            headers={"Content-Type": "application/json"},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app, follow_redirects=False) as tc:
+        response = tc.get("/documents")
+
+    assert response.status_code == 200
+    assert response.history == []
+    assert response.content == upstream_body
+    assert response.json() == documents
+    assert [item["status"] for item in response.json()] == [
+        item["status"] for item in documents
+    ]
+    assert all(set(item) == PUBLIC_DOCUMENT_FIELDS for item in response.json())
+    assert response.headers["content-type"] == "application/json"
+    assert captured == {"count": 1, "method": "GET", "path": "/documents"}
+
+
+def test_get_empty_collection_preserves_empty_list(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    upstream_body = b"[]"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=upstream_body,
+            headers={"Content-Type": "application/json"},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app, follow_redirects=False) as tc:
+        response = tc.get("/documents")
+
+    assert response.status_code == 200
+    assert response.content == upstream_body
+    assert response.json() == []
+
+
+def test_ticket_status_url_is_directly_queryable_through_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    document_id = "507f1f77bcf86cd799439011"
+    created_at = "2026-11-28T12:00:00Z"
+    status_url = f"/documents/{document_id}"
+    ticket = {
+        "document_id": document_id,
+        "status": "pending",
+        "created_at": created_at,
+        "status_url": status_url,
+    }
+    document = {
+        "id": document_id,
+        "filename": "queued.pdf",
+        "checksum": "b" * 64,
+        "size_bytes": 2048,
+        "status": "pending",
+        "content": None,
+        "page_count": None,
+        "error_message": None,
+        "created_at": created_at,
+        "updated_at": created_at,
+    }
+    ticket_body = json.dumps(ticket, separators=(",", ":")).encode()
+    document_body = json.dumps(document, separators=(",", ":")).encode()
+    requests = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            return httpx.Response(
+                202,
+                content=ticket_body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Location": status_url,
+                },
+                request=request,
+            )
+        return httpx.Response(
+            200,
+            content=document_body,
+            headers={"Content-Type": "application/json"},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app, follow_redirects=False) as tc:
+        accepted = tc.post(
+            "/documents/",
+            files={"file": ("queued.pdf", b"%PDF-1.7 payload", "application/pdf")},
+        )
+        status_response = tc.get(accepted.json()["status_url"])
+
+    assert accepted.status_code == 202
+    assert accepted.history == []
+    assert accepted.content == ticket_body
+    assert accepted.headers["location"] == accepted.json()["status_url"]
+    assert status_response.status_code == 200
+    assert status_response.history == []
+    assert status_response.content == document_body
+    assert status_response.json()["id"] == accepted.json()["document_id"]
+    assert status_response.json()["created_at"] == accepted.json()["created_at"]
+    assert status_response.json()["status"] == "pending"
+    assert status_response.json()["content"] is None
+    assert status_response.json()["page_count"] is None
+    assert status_response.json()["error_message"] is None
+    assert requests == [
+        ("POST", "/documents/"),
+        ("GET", status_url),
+    ]
 
 
 # ---------------------------------------------------------------------------

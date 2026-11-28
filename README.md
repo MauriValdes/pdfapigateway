@@ -134,7 +134,7 @@ Endpoints
 - `200 OK`: documento existente identificado mediante checksum.
 - Ambas respuestas devuelven un ticket con `document_id`, `status`,
   `created_at` y `status_url`. El encabezado `Location` contiene la ruta de
-  consulta anunciada, por ejemplo `/documents/abc123`.
+  consulta anunciada, por ejemplo `/documents/507f1f77bcf86cd799439011`.
 - El cliente consulta posteriormente el estado con
   `GET /documents/{document_id}`; el POST no espera la extracción.
 - MS1 conserva el status, cuerpo y encabezados de respuesta de MS3.
@@ -147,26 +147,43 @@ Ejemplo de ticket:
 
 ```json
 {
-  "document_id": "abc123",
+  "document_id": "507f1f77bcf86cd799439011",
   "status": "pending",
   "created_at": "2026-11-28T12:00:00Z",
-  "status_url": "/documents/abc123"
+  "status_url": "/documents/507f1f77bcf86cd799439011"
 }
 ```
 
-`Location: /documents/abc123`
+`Location: /documents/507f1f77bcf86cd799439011`
 
 **GET `/documents`** — Listar documentos
-- Deriva a: `GET /documents` de MS3.
-- Códigos de estado propagados: `200` (éxito), `500` (error interno de MS3).
+- Ruta pública y upstream canónica: `GET /documents` (sin barra final).
+- Devuelve la lista de representaciones públicas en el orden enviado por MS3;
+  una colección vacía se devuelve como `[]`.
+- MS1 conserva el cuerpo, status y `Content-Type` de MS3.
 - Ejemplo con curl (PowerShell):
   ```powershell
   Invoke-RestMethod -Uri "http://localhost:8080/documents" -Method Get
   ```
 
 **GET `/documents/{document_id}`** — Consultar documento
-- Deriva a: `GET /documents/{id}` de MS3.
-- Códigos de estado propagados: `200` (encontrado), `404` (no encontrado), `500` (error interno de MS3).
+- Ruta pública y upstream canónica: `GET /documents/{document_id}`.
+- La ruta anunciada por `status_url` y `Location` se puede solicitar
+  directamente a MS1; para el ejemplo anterior:
+  `GET /documents/507f1f77bcf86cd799439011`.
+- MS1 conserva literalmente el status, los bytes del cuerpo y `Content-Type`;
+  la representación pública y la protección de campos internos son
+  responsabilidad de MS3.
+- Cada documento contiene exactamente: `id`, `filename`, `checksum`,
+  `size_bytes`, `status`, `content`, `page_count`, `error_message`,
+  `created_at` y `updated_at`.
+- Estados oficiales: `uploading`, `pending`, `processing`, `completed` y
+  `failed`. Los estados históricos desconocidos se conservan tal como los
+  devuelve MS3.
+- Para `uploading`, `pending` y `processing`, `content`, `page_count` y
+  `error_message` son `null`. Para `completed`, `error_message` es `null`;
+  para `failed`, `content` y `page_count` son `null` y MS3 devuelve un mensaje
+  público seguro. En estados desconocidos, esos tres campos son `null`.
 
 **PATCH `/documents/{document_id}`** — Actualizar documento parcialmente
 - Cuerpo: JSON con los campos a actualizar (status, content, page_count, error_message).
@@ -179,10 +196,12 @@ Ejemplo de ticket:
 
 ### Diferencia entre rutas `/documents` y `/documents/`
 
+- `POST /documents/` (con slash final) se usa para recibir un documento.
 - `GET /documents` (sin slash final) se usa para listar documentos.
-- `POST /documents/` (con slash final) se usa para crear un documento.
+- `GET /documents/{document_id}` se usa para consultar un documento.
 
-Esta distinción se mantiene exactamente como está implementada en MS3 y replicada en MS1. No modificar rutas ni contratos.
+Estas formas canónicas se mantienen como están implementadas en MS3 y
+replicadas en MS1. Utilizarlas evita redirecciones por normalización de slash.
 
 ### Propagación de errores y cabeceras
 
