@@ -640,6 +640,211 @@ def test_ms3_500_code_preserved(monkeypatch: pytest.MonkeyPatch):
     assert captured["path"] == "/documents/"
 
 
+@pytest.mark.parametrize(
+    ("status_code", "method"),
+    [
+        (400, "POST"),
+        (404, "GET"),
+        (405, "GET"),
+        (413, "POST"),
+        (422, "POST"),
+        (429, "POST"),
+        (500, "POST"),
+        (502, "GET"),
+        (503, "POST"),
+        (504, "GET"),
+    ],
+)
+def test_ms3_http_error_is_passed_through_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, method: str
+):
+    body = b'{"detail":"upstream sentinel response"}'
+    headers = {
+        "Content-Type": "application/problem+json",
+        "X-Upstream-Trace": "trace-123",
+        "Connection": "X-Private-Hop",
+        "X-Private-Hop": "must-not-leak",
+    }
+    if status_code == 429:
+        headers["Retry-After"] = "17"
+    if status_code == 503:
+        headers["Retry-After"] = "Wed, 21 Oct 2015 07:28:00 GMT"
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            status_code, content=body, headers=headers, request=request
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        if method == "POST":
+            response = tc.post(
+                "/documents/",
+                files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
+            )
+        else:
+            response = tc.get("/documents/abc")
+
+    assert response.status_code == status_code
+    assert response.content == body
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.headers["x-upstream-trace"] == "trace-123"
+    assert "x-private-hop" not in response.headers
+    if "Retry-After" in headers:
+        assert response.headers["retry-after"] == headers["Retry-After"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("retry_after", ["17", "Wed, 21 Oct 2015 07:28:00 GMT"])
+@pytest.mark.parametrize("status_code", [429, 503])
+def test_retry_after_is_preserved_literally(
+    monkeypatch: pytest.MonkeyPatch, status_code: int, retry_after: str
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status_code,
+            content=b'{"detail":"unavailable"}',
+            headers={"Retry-After": retry_after},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.get("/documents")
+    assert response.status_code == status_code
+    assert response.headers["retry-after"] == retry_after
+
+
+def test_forward_request_removes_connection_announced_hop_headers_and_regenerates_framing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(dict(request.headers))
+        captured["body"] = request.content
+        return httpx.Response(202, content=b"{}", request=request)
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.post(
+            "/documents/",
+            headers={
+                "Connection": "X-Private-Hop, keep-alive",
+                "X-Private-Hop": "secret",
+                "X-End-To-End": "preserve",
+                "Host": "incoming-host.invalid",
+                "Content-Length": "999",
+            },
+            files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        )
+
+    assert response.status_code == 202
+    assert "x-private-hop" not in captured
+    assert captured.get("connection") != "X-Private-Hop, keep-alive"
+    assert captured["host"] == "mockserver:8000"
+    assert captured["x-end-to-end"] == "preserve"
+    assert int(captured["content-length"]) == len(captured["body"])
+    assert captured["content-type"].startswith("multipart/form-data; boundary=")
+
+
+def test_repeated_connection_request_headers_remove_all_announced_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(dict(request.headers))
+        return httpx.Response(202, content=b"{}", request=request)
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.post(
+            "/documents/",
+            headers=[
+                ("cOnNeCtIoN", " X-Request-Hop-One "),
+                ("CONNECTION", "X-Request-Hop-Two"),
+                ("X-Request-Hop-One", "remove-one"),
+                ("x-request-hop-two", "remove-two"),
+                ("X-Request-End-To-End", "preserve-request"),
+            ],
+            files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        )
+
+    assert response.status_code == 202
+    assert "x-request-hop-one" not in captured
+    assert "x-request-hop-two" not in captured
+    assert captured["x-request-end-to-end"] == "preserve-request"
+
+
+def test_repeated_connection_response_headers_remove_all_announced_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            503,
+            content=b"upstream unavailable",
+            headers=[
+                ("cOnNeCtIoN", " X-Response-Hop-One "),
+                ("CONNECTION", "X-Response-Hop-Two"),
+                ("X-Response-Hop-One", "remove-one"),
+                ("x-response-hop-two", "remove-two"),
+                ("X-Response-End-To-End", "preserve-response"),
+            ],
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.get("/documents")
+
+    assert response.status_code == 503
+    assert response.content == b"upstream unavailable"
+    assert "x-response-hop-one" not in response.headers
+    assert "x-response-hop-two" not in response.headers
+    assert response.headers["x-response-end-to-end"] == "preserve-response"
+
+
+@pytest.mark.parametrize(
+    ("method", "exception"),
+    [
+        ("POST", httpx.ConnectError("dns://internal-secret user:password")),
+        ("POST", httpx.ReadError("protocol sentinel at http://internal:8001/private")),
+        ("POST", httpx.ReadTimeout("timeout sentinel: credentials=secret")),
+        ("GET", httpx.ConnectError("https://internal-secret/private")),
+    ],
+)
+def test_transport_failures_have_safe_public_message_and_one_attempt(
+    monkeypatch: pytest.MonkeyPatch, method: str, exception: httpx.RequestError
+):
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise exception
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        if method == "POST":
+            response = tc.post(
+                "/documents/",
+                files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
+            )
+        else:
+            response = tc.get("/documents/abc")
+
+    expected_status = 504 if isinstance(exception, httpx.TimeoutException) else 502
+    assert response.status_code == expected_status
+    assert len(calls) == 1
+    public_body = response.content.decode()
+    for secret in ("internal-secret", "password", "private", "credentials=secret", str(exception)):
+        assert secret not in public_body
+    assert "Traceback" not in public_body
+    assert "MS3" not in public_body
+
+
 # ---------------------------------------------------------------------------
 # 10. ConnectError -> 502 controlado
 # ---------------------------------------------------------------------------

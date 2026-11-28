@@ -60,22 +60,48 @@ _RECEIPT_OPENAPI_SCHEMA = {
 }
 
 
-def _clean_forward_headers(headers: dict[str, str]) -> dict[str, str]:
+def _connection_header_tokens(
+    headers: dict[str, str], connection_values: list[str] | None = None
+) -> set[str]:
+    """Obtiene los nombres de headers hop-by-hop anunciados por Connection."""
+    tokens = {
+        token.strip().lower()
+        for key, value in headers.items()
+        if key.lower() == "connection"
+        for token in value.split(",")
+        if token.strip()
+    }
+    tokens.update(
+        token.strip().lower()
+        for value in connection_values or []
+        for token in value.split(",")
+        if token.strip()
+    )
+    return tokens
+
+
+def _clean_forward_headers(
+    headers: dict[str, str], connection_values: list[str] | None = None
+) -> dict[str, str]:
     """Elimina cabeceras de transporte y de host antes de reenviar a MS3."""
+    connection_tokens = _connection_header_tokens(headers, connection_values)
     return {
         key: value
         for key, value in headers.items()
         if key.lower() not in _HOP_BY_HOP_HEADERS
+        and key.lower() not in connection_tokens
         and key.lower() not in {"host", "content-length"}
     }
 
 
 def _clean_response_headers(headers: dict[str, str]) -> dict[str, str]:
     """Elimina cabeceras de transporte antes de devolver al cliente."""
+    connection_tokens = _connection_header_tokens(headers)
     return {
         key: value
         for key, value in headers.items()
         if key.lower() not in _HOP_BY_HOP_HEADERS
+        and key.lower() not in connection_tokens
         and key.lower() != "content-length"
     }
 
@@ -162,7 +188,9 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         response = await client.proxy_request(
             "POST",
             "/documents/",
-            headers=_clean_forward_headers(dict(request.headers)),
+            headers=_clean_forward_headers(
+                dict(request.headers), request.headers.getlist("connection")
+            ),
             files=files,
         )
     except MS3ClientError as exc:
@@ -197,7 +225,9 @@ async def get_document(document_id: str, request: Request):
         response = await client.proxy_request(
             "GET",
             f"/documents/{document_id}",
-            headers=_clean_forward_headers(dict(request.headers)),
+            headers=_clean_forward_headers(
+                dict(request.headers), request.headers.getlist("connection")
+            ),
         )
     except MS3ClientError as exc:
         _raise_transport_error(exc)

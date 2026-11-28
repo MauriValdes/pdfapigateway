@@ -198,17 +198,20 @@ replicadas en MS1. Utilizarlas evita redirecciones por normalización de slash.
 
 ### Propagación de errores y cabeceras
 
-- Las respuestas de MS3 (código de estado, cuerpo y Content-Type) se propagan tal cual al cliente, incluidos los errores `4xx` y `5xx`.
-- Errores de conexión con MS3 (`httpx.ConnectError`) se convierten en **HTTP 502 Bad Gateway** con detalle "No se pudo conectar con el servicio de documentos".
-- Timeouts de MS3 (`httpx.TimeoutException`) se convierten en **HTTP 504 Gateway Timeout** con detalle "El servicio de documentos no respondió a tiempo".
-- Las cabeceras hop-by-hop (`connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`) se eliminan antes de reenviar la solicitud a MS3 y antes de devolver la respuesta al cliente. También se eliminan `host` y `content-length`.
+- MS1 devuelve sin reinterpretar las respuestas HTTP recibidas de MS3, incluidos status, bytes del cuerpo y `Content-Type`; esto incluye errores como `400`, `404`, `405`, `413`, `422`, `429`, `500`, `502`, `503` y `504`. Un `405` de MS3 es distinto del rechazo local de `PATCH`/`DELETE`. MS1 no aplica una política propia de saneamiento al cuerpo de MS3.
+- Los errores de comunicación que impiden recibir una respuesta se generan en MS1: un error de conexión (`httpx.ConnectError`, incluido un fallo de resolución/conexión) produce **502 Bad Gateway**; otros errores de solicitud/protocolo producen **502** genérico; un timeout HTTPX produce **504 Gateway Timeout**. Los detalles públicos de MS1 son genéricos y no incluyen la excepción HTTPX.
+- `503 Service Unavailable` es una respuesta HTTP recibida de MS3 (por ejemplo, servicio o base de datos no disponible) y se propaga como respuesta upstream; no es la clasificación usada por MS1 para una conexión fallida. `502` generado por MS1 indica que no obtuvo una respuesta válida por un fallo de transporte. `504` generado por MS1 indica que HTTPX agotó el timeout aplicable.
+- `MS3_TIMEOUT` configura el timeout HTTPX de cada llamada y vale `40` segundos por defecto. HTTPX aplica este valor a sus fases de conexión, lectura, escritura y espera de pool; no constituye necesariamente un límite absoluto de duración total si hay actividad de lectura que no excede el timeout entre operaciones.
+- MS1 no reintenta automáticamente solicitudes ni respuestas HTTP de error. En particular, un timeout durante `POST` deja incierto el resultado: MS3 podría haber persistido el PDF aunque la respuesta no llegara a MS1. Si el cliente decide reenviar manualmente el mismo PDF, MS3 calcula el checksum y puede devolver el ticket del documento ya existente; MS1 no realiza consultas compensatorias ni deduplicación propia.
+- Se eliminan las cabeceras hop-by-hop conocidas y las adicionales anunciadas por `Connection`. En solicitudes entrantes también se descartan `Host` y `Content-Length`; HTTPX genera el framing y el `Content-Length` correcto para el multipart reenviado. En respuestas se omiten `Content-Length` y datos de transporte para que el servidor genere el framing de salida. Se conservan encabezados end-to-end como `Content-Type`, `Location` y `Retry-After` sin reinterpretar sus valores.
+- MS1 conserva las respuestas legítimas recibidas; no puede garantizar que un upstream defectuoso o comprometido no envíe cuerpos inseguros. La generación y sanitización de errores públicos de MS3 corresponde a MS3.
 
 Variables de entorno
 --------------------
 | Variable | Valor por defecto (ejemplo) | Descripción | Obligatoria |
 |----------|----------------------------|-------------|-------------|
 | `MS3_URL` | `http://localhost:8001` | URL base de MS3 (solo la base, sin `/documents`) | No |
-| `MS3_TIMEOUT` | `40` | Timeout (s) para llamadas a MS3. Debe ser mayor que `EXTRACT_SERVICE_TIMEOUT` de MS3 (30s) | No |
+| `MS3_TIMEOUT` | `40` | Timeout HTTPX por fase de comunicación para llamadas a MS3; no necesariamente límite total de pared | No |
 | `LOG_LEVEL` | `INFO` | Nivel de logging (DEBUG, INFO, WARNING, ERROR, CRITICAL) | No |
 
 El listener de MS1 usa el puerto interno `8000`. En el Compose integrado, el
