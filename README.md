@@ -7,13 +7,11 @@ externos de la arquitectura de microservicios de gestión de documentos PDF.
 Recibe las solicitudes y las deriva al microservicio correspondiente
 (actualmente MS3 – PDF CRUD Service), devolviendo las respuestas al cliente.
 
-Los cinco endpoints proxy hacia MS3 ya están implementados:
+Los tres endpoints públicos de documentos proxy hacia MS3:
 
 - POST `/documents/` — recibir documento para procesamiento asíncrono
 - GET `/documents` — listar documentos
 - GET `/documents/{document_id}` — consultar documento
-- PATCH `/documents/{document_id}` — actualizar documento
-- DELETE `/documents/{document_id}` — eliminar documento
 
 Además expone `GET /` (información del servicio) y `GET /health` (healthcheck).
 
@@ -122,8 +120,6 @@ Endpoints
 | POST | `/documents/` | Recibir documento | `POST /documents/` |
 | GET | `/documents` | Listar documentos | `GET /documents` |
 | GET | `/documents/{document_id}` | Consultar documento | `GET /documents/{id}` |
-| PATCH | `/documents/{document_id}` | Actualizar documento parcialmente | `PATCH /documents/{id}` |
-| DELETE | `/documents/{document_id}` | Eliminar documento | `DELETE /documents/{id}` |
 
 ### Detalle de operaciones proxy
 
@@ -185,14 +181,11 @@ Ejemplo de ticket:
   para `failed`, `content` y `page_count` son `null` y MS3 devuelve un mensaje
   público seguro. En estados desconocidos, esos tres campos son `null`.
 
-**PATCH `/documents/{document_id}`** — Actualizar documento parcialmente
-- Cuerpo: JSON con los campos a actualizar (status, content, page_count, error_message).
-- Deriva a: `PATCH /documents/{id}` de MS3.
-- Códigos de estado propagados: `200` (actualizado), `404` (no encontrado), `500` (error interno de MS3).
+### Métodos de modificación no disponibles
 
-**DELETE `/documents/{document_id}`** — Eliminar documento
-- Deriva a: `DELETE /documents/{id}` de MS3.
-- Códigos de estado propagados: `204` (eliminado, sin cuerpo), `404` (no encontrado), `500` (error interno de MS3).
+`PATCH /documents/{document_id}` y `DELETE /documents/{document_id}` responden
+`405 Method Not Allowed` mediante el enrutamiento local de MS1. No se reenvían
+a MS3, independientemente del identificador o del cuerpo de la solicitud.
 
 ### Diferencia entre rutas `/documents` y `/documents/`
 

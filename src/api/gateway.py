@@ -16,7 +16,6 @@ idéntico al enfoque de MS3.
 """
 
 import logging
-from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
@@ -170,7 +169,6 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         _raise_transport_error(exc)
     return _forward_response(response)
 
-
 @router.get(
     "",
     summary="Listar documentos",
@@ -198,44 +196,6 @@ async def get_document(document_id: str, request: Request):
     try:
         response = await client.proxy_request(
             "GET",
-            f"/documents/{document_id}",
-            headers=_clean_forward_headers(dict(request.headers)),
-        )
-    except MS3ClientError as exc:
-        _raise_transport_error(exc)
-    return _forward_response(response)
-
-
-@router.patch(
-    "/{document_id}",
-    summary="Actualizar un documento parcialmente",
-    description="Envía los campos a actualizar (JSON) a MS3 sin modificar su estructura.",
-)
-async def update_document(document_id: str, request: Request):
-    client: MS3Client = get_ms3_client()
-    body = await request.json()
-    try:
-        response = await client.proxy_request(
-            "PATCH",
-            f"/documents/{document_id}",
-            json=body,
-            headers=_clean_forward_headers(dict(request.headers)),
-        )
-    except MS3ClientError as exc:
-        _raise_transport_error(exc)
-    return _forward_response(response)
-
-
-@router.delete(
-    "/{document_id}",
-    summary="Eliminar un documento",
-    description="Elimina el documento identificado por document_id (204 sin cuerpo).",
-)
-async def delete_document(document_id: str, request: Request):
-    client: MS3Client = get_ms3_client()
-    try:
-        response = await client.proxy_request(
-            "DELETE",
             f"/documents/{document_id}",
             headers=_clean_forward_headers(dict(request.headers)),
         )

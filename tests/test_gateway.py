@@ -60,6 +60,23 @@ def _install_client(monkeypatch: pytest.MonkeyPatch, handler):
     return client
 
 
+def _install_unavailable_ms3(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    counts = {"client_resolutions": 0, "requests": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        counts["requests"] += 1
+        raise httpx.ConnectError("MS3 no disponible", request=request)
+
+    client = _make_mock_client(handler)
+
+    def get_client() -> MS3Client:
+        counts["client_resolutions"] += 1
+        return client
+
+    monkeypatch.setattr(gateway_module, "get_ms3_client", get_client)
+    return counts
+
+
 @pytest.fixture
 def test_client(monkeypatch: pytest.MonkeyPatch):
     _install_client(monkeypatch, lambda request: httpx.Response(200, request=request))
@@ -471,45 +488,95 @@ def test_get_document_not_found_returns_404(monkeypatch: pytest.MonkeyPatch):
 
 
 # ---------------------------------------------------------------------------
-# 5. PATCH -> 200 y cuerpo propagados
+# 5. PATCH público se rechaza localmente por routing
 # ---------------------------------------------------------------------------
 
 
-def test_patch_document_returns_200(monkeypatch: pytest.MonkeyPatch):
-    captured: dict[str, Any] = {}
+@pytest.mark.parametrize(
+    ("document_id", "body_kind"),
+    [
+        ("507f1f77bcf86cd799439011", "status"),
+        ("invalid-id", "status"),
+        ("507f1f77bcf86cd799439011", "content-and-page-count"),
+        ("507f1f77bcf86cd799439011", "error-message"),
+        ("507f1f77bcf86cd799439011", "internal-fields"),
+        ("507f1f77bcf86cd799439011", "unknown-field"),
+        ("507f1f77bcf86cd799439011", "empty"),
+        ("507f1f77bcf86cd799439011", "malformed-json"),
+    ],
+)
+def test_patch_is_rejected_without_resolving_or_calling_ms3(
+    monkeypatch: pytest.MonkeyPatch, document_id: str, body_kind: str
+):
+    counts = _install_unavailable_ms3(monkeypatch)
+    kwargs = {}
+    body_by_kind = {
+        "status": {"status": "completed"},
+        "content-and-page-count": {"content": "text", "page_count": 2},
+        "error-message": {"error_message": "error"},
+        "internal-fields": {
+            "worker_id": "private-worker",
+            "fencing_token": "private-token",
+            "attempt_count": 3,
+        },
+        "unknown-field": {"not_a_document_field": True},
+    }
+    if body_kind in body_by_kind:
+        kwargs["json"] = body_by_kind[body_kind]
+    elif body_kind == "empty":
+        kwargs["content"] = b""
+    elif body_kind == "malformed-json":
+        kwargs["content"] = b"{malformed"
+        kwargs["headers"] = {"Content-Type": "application/json"}
 
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured["path"] = request.url.path
-        captured["json"] = json.loads(request.content)
-        return httpx.Response(200, json={"id": "abc", "status": "completed"}, request=request)
-
-    _install_client(monkeypatch, handler)
     with TestClient(app) as tc:
-        response = tc.patch("/documents/abc", json={"status": "completed"})
-    assert response.status_code == 200
-    assert response.json() == {"id": "abc", "status": "completed"}
-    assert captured["path"] == "/documents/abc"
-    assert captured["json"] == {"status": "completed"}
+        response = tc.patch(f"/documents/{document_id}", **kwargs)
+    assert response.status_code == 405
+    assert counts == {"client_resolutions": 0, "requests": 0}
 
 
 # ---------------------------------------------------------------------------
-# 6. DELETE -> 204 sin cuerpo
+# 6. DELETE público se rechaza localmente por routing
 # ---------------------------------------------------------------------------
 
 
-def test_delete_document_returns_204_no_content(monkeypatch: pytest.MonkeyPatch):
-    captured: dict[str, Any] = {}
-
-    async def handler(request: httpx.Request) -> httpx.Response:
-        captured["path"] = request.url.path
-        return httpx.Response(204, content=b"", request=request)
-
-    _install_client(monkeypatch, handler)
+@pytest.mark.parametrize(
+    ("document_id", "with_body"),
+    [
+        ("507f1f77bcf86cd799439011", False),
+        ("invalid-id", False),
+        ("507f1f77bcf86cd799439011", True),
+        ("invalid-id", True),
+    ],
+)
+def test_delete_is_rejected_without_resolving_or_calling_ms3(
+    monkeypatch: pytest.MonkeyPatch, document_id: str, with_body: bool
+):
+    counts = _install_unavailable_ms3(monkeypatch)
     with TestClient(app) as tc:
-        response = tc.delete("/documents/abc")
-    assert response.status_code == 204
-    assert response.content == b""
-    assert captured["path"] == "/documents/abc"
+        if with_body:
+            response = tc.request(
+                "DELETE",
+                f"/documents/{document_id}",
+                json={"reason": "not allowed"},
+            )
+        else:
+            response = tc.delete(f"/documents/{document_id}")
+    assert response.status_code == 405
+    assert counts == {"client_resolutions": 0, "requests": 0}
+
+
+def test_document_openapi_exposes_only_allowed_methods():
+    openapi = app.openapi()
+    document_operations = openapi["paths"]["/documents/{document_id}"]
+
+    assert "get" in document_operations
+    assert "patch" not in document_operations
+    assert "delete" not in document_operations
+    post_responses = openapi["paths"]["/documents/"]["post"]["responses"]
+    assert "200" in post_responses
+    assert "202" in post_responses
+    assert "201" not in post_responses
 
 
 # ---------------------------------------------------------------------------
