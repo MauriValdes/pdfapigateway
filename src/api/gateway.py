@@ -45,6 +45,21 @@ _HOP_BY_HOP_HEADERS = {
     "upgrade",
 }
 
+_RECEIPT_OPENAPI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "document_id": {"type": "string"},
+        "status": {
+            "type": "string",
+            "enum": ["uploading", "pending", "processing", "completed", "failed"],
+        },
+        "created_at": {"type": "string", "format": "date-time"},
+        "status_url": {"type": "string"},
+    },
+    "required": ["document_id", "status", "created_at", "status_url"],
+    "additionalProperties": False,
+}
+
 
 def _clean_forward_headers(headers: dict[str, str]) -> dict[str, str]:
     """Elimina cabeceras de transporte y de host antes de reenviar a MS3."""
@@ -101,12 +116,39 @@ def _raise_transport_error(exc: MS3ClientError) -> None:
 
 @router.post(
     "/",
-    status_code=status.HTTP_201_CREATED,
-    summary="Subir y registrar un PDF",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Recibir un PDF para procesamiento asíncrono",
     description=(
         "Recibe un archivo PDF en multipart/form-data (campo 'file') y lo "
-        "deriva a MS3 para su registro y extracción de texto."
+        "deriva a MS3. MS3 responde con un ticket de recepción; el resultado "
+        "se consulta posteriormente mediante status_url."
     ),
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Checksum duplicado; se devuelve el ticket del documento existente.",
+            "content": {
+                "application/json": {"schema": _RECEIPT_OPENAPI_SCHEMA}
+            },
+            "headers": {
+                "Location": {
+                    "description": "Ruta relativa para consultar el documento.",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+        status.HTTP_202_ACCEPTED: {
+            "description": "Recepción nueva o recuperación exitosa.",
+            "content": {
+                "application/json": {"schema": _RECEIPT_OPENAPI_SCHEMA}
+            },
+            "headers": {
+                "Location": {
+                    "description": "Ruta relativa para consultar el documento.",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+    },
 )
 async def upload_pdf(request: Request, file: UploadFile = File(...)):
     client: MS3Client = get_ms3_client()

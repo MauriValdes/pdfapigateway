@@ -9,7 +9,7 @@ Recibe las solicitudes y las deriva al microservicio correspondiente
 
 Los cinco endpoints proxy hacia MS3 ya están implementados:
 
-- POST `/documents/` — crear/subir documento
+- POST `/documents/` — recibir documento para procesamiento asíncrono
 - GET `/documents` — listar documentos
 - GET `/documents/{document_id}` — consultar documento
 - PATCH `/documents/{document_id}` — actualizar documento
@@ -28,34 +28,30 @@ Responsabilidades
 - Eliminar cabeceras hop-by-hop (RFC 7230) antes de reenviar solicitudes y respuestas.
 - No implementar lógica de negocio propia (eso corresponde a MS2 y MS3).
 - No conectarse directamente a MongoDB.
-- No invocar directamente a MS2 para el flujo normal de gestión de documentos
-  (MS3 es quien orquesta la extracción con MS2).
+- No invocar directamente a MS2; MS1 solo deriva la recepción a MS3.
 
 Arquitectura
 ------------
-El flujo de procesamiento es síncrono:
+La recepción es asíncrona: MS1 deriva el archivo a MS3 y devuelve el ticket
+cuando MS3 confirma la recepción. El resultado se consulta posteriormente.
 
 ```
 Cliente → MS1 (API Gateway)
                 │
                 │ HTTP proxy (httpx) — solo llama a MS3
                 ▼
-          MS3 (PDF CRUD Service)
-                │
-                ├─ HTTP (síncrono) → MS2 (extracción de texto PDF)
-                │                      MS2 es stateless y no usa MongoDB
-                │
-                └─ MongoDB (persistencia de documentos)
-                   Solo MS3 alcanza a MongoDB (vía db_net, red internal)
+                   MS3 (PDF CRUD Service)
+                         │
+                         └─ MongoDB + GridFS (recepción durable)
+                            Solo MS3 alcanza a MongoDB
 ```
 
 Relaciones entre servicios:
 
 - **MS1 → MS3**: MS1 reenvía todas las solicitudes de documentos a MS3
   mediante `MS3_URL=http://crud-service:8000` (dentro de Docker).
-- **MS3 → MS2**: MS3 invoca a MS2 para extraer texto de PDF mediante
-  `EXTRACT_SERVICE_URL=http://extract-service:8000` (flujo síncrono dentro
-  del procesamiento).
+- **Procesamiento posterior**: el worker aún no está activado; MS1 no espera
+  la extracción durante la recepción.
 - **MS3 → MongoDB**: MS3 persiste documentos en MongoDB mediante `MONGO_URL`.
   Solo MS3 alcanza a MongoDB.
 - **MS2 → (nada)**: MS2 es stateless, no utiliza MongoDB ni llama a ningún
@@ -68,10 +64,12 @@ conectividad de red técnicamente posible entre ellos. Sin embargo, MS1 **no
 implementa llamadas directas a MS2**: todas las operaciones de documentos se
 derivan a MS3.
 
-Integración actual
-------------------
-La integración entre MS1, MS2 y MS3 es **síncrona**. No hay colas de mensajes
-ni procesamiento en segundo plano implementado.
+Recepción actual
+----------------
+La recepción del PDF es asíncrona respecto de su extracción: MS3 persiste el
+archivo y devuelve un ticket. El cliente consulta el estado mediante
+`GET /documents/{document_id}`. El worker todavía no está activado, por lo que
+esta descripción no implica que la extracción en segundo plano esté operativa.
 
 Responsabilidades por microservicio
 -----------------------------------
@@ -79,8 +77,9 @@ Responsabilidades por microservicio
   hacia MS3. No contiene lógica de negocio ni acceso a base de datos.
 - **MS2 (pdfextractext)**: extracción de texto de PDF. Stateless, sin base de
   datos, expone `POST /extract`.
-- **MS3 (pdfcrudservice)**: CRUD de documentos, persistencia en MongoDB y
-  coordinación del procesamiento síncrono con MS2.
+- **MS3 (pdfcrudservice)**: validación y recepción durable de documentos,
+  persistencia en MongoDB/GridFS y autoridad sobre la deduplicación. La
+  extracción no se ejecuta durante el POST.
 
 Tecnologías
 -----------
@@ -120,7 +119,7 @@ Endpoints
 |--------|------|-------------|--------------|
 | GET | `/` | Información del servicio | No (propio de MS1) |
 | GET | `/health` | Healthcheck básico de MS1 | No (propio de MS1) |
-| POST | `/documents/` | Crear/subir documento | `POST /documents/` |
+| POST | `/documents/` | Recibir documento | `POST /documents/` |
 | GET | `/documents` | Listar documentos | `GET /documents` |
 | GET | `/documents/{document_id}` | Consultar documento | `GET /documents/{id}` |
 | PATCH | `/documents/{document_id}` | Actualizar documento parcialmente | `PATCH /documents/{id}` |
@@ -128,14 +127,34 @@ Endpoints
 
 ### Detalle de operaciones proxy
 
-**POST `/documents/`** — Crear/subir documento
+**POST `/documents/`** — Recibir documento
 - Cuerpo: `multipart/form-data` con campo `file` (archivo PDF).
 - Deriva a: `POST /documents/` de MS3.
-- Códigos de estado propagados desde MS3: `201` (creado), `400` (archivo no PDF o vacío), `413` (archivo demasiado grande), `500` (error interno de MS3).
+- `202 Accepted`: recepción nueva o recuperación exitosa.
+- `200 OK`: documento existente identificado mediante checksum.
+- Ambas respuestas devuelven un ticket con `document_id`, `status`,
+  `created_at` y `status_url`. El encabezado `Location` contiene la ruta de
+  consulta anunciada, por ejemplo `/documents/abc123`.
+- El cliente consulta posteriormente el estado con
+  `GET /documents/{document_id}`; el POST no espera la extracción.
+- MS1 conserva el status, cuerpo y encabezados de respuesta de MS3.
 - Ejemplo con curl (PowerShell):
   ```powershell
   Invoke-RestMethod -Uri "http://localhost:8080/documents/" -Method Post -Form @{ file = Get-Item ".\document.pdf" }
   ```
+
+Ejemplo de ticket:
+
+```json
+{
+  "document_id": "abc123",
+  "status": "pending",
+  "created_at": "2026-11-28T12:00:00Z",
+  "status_url": "/documents/abc123"
+}
+```
+
+`Location: /documents/abc123`
 
 **GET `/documents`** — Listar documentos
 - Deriva a: `GET /documents` de MS3.

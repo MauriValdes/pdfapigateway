@@ -51,20 +51,33 @@ def test_client(monkeypatch: pytest.MonkeyPatch):
 
 
 # ---------------------------------------------------------------------------
-# 1. POST PDF válido -> 201 propagado
+# 1. POST PDF nuevo -> ticket 202 propagado sin modificaciones
 # ---------------------------------------------------------------------------
 
 
-def test_post_pdf_valid_returns_201(monkeypatch: pytest.MonkeyPatch):
+def test_post_pdf_new_preserves_async_receipt(monkeypatch: pytest.MonkeyPatch):
     captured: dict[str, Any] = {}
+    ticket = {
+        "document_id": "abc",
+        "status": "pending",
+        "created_at": "2026-11-28T12:00:00Z",
+        "status_url": "/documents/abc",
+    }
+    upstream_body = json.dumps(ticket, separators=(",", ":")).encode()
 
     async def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
         captured["path"] = request.url.path
         captured["content_type"] = request.headers.get("content-type")
         captured["body"] = request.content
+        captured["count"] = captured.get("count", 0) + 1
         return httpx.Response(
-            201,
-            json={"id": "abc", "status": "completed", "page_count": 3},
+            202,
+            content=upstream_body,
+            headers={
+                "Content-Type": "application/json",
+                "Location": "/documents/abc",
+            },
             request=request,
         )
 
@@ -74,11 +87,93 @@ def test_post_pdf_valid_returns_201(monkeypatch: pytest.MonkeyPatch):
             "/documents/",
             files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
         )
-    assert response.status_code == 201
-    assert response.json() == {"id": "abc", "status": "completed", "page_count": 3}
+    assert response.status_code == 202
+    assert response.content == upstream_body
+    assert response.json() == ticket
+    assert set(response.json()) == {
+        "document_id",
+        "status",
+        "created_at",
+        "status_url",
+    }
+    assert response.headers["location"] == "/documents/abc"
+    assert response.headers["content-type"] == "application/json"
+    assert captured["method"] == "POST"
     assert captured["path"] == "/documents/"
     assert captured["content_type"].startswith("multipart/form-data")
     assert b"%PDF-1.4 fake" in captured["body"]
+    assert captured["count"] == 1
+
+
+@pytest.mark.parametrize(
+    "document_status",
+    ["uploading", "pending", "processing", "completed", "failed"],
+)
+def test_post_duplicate_preserves_async_receipt(
+    monkeypatch: pytest.MonkeyPatch, document_status: str
+):
+    ticket = {
+        "document_id": "existing-id",
+        "status": document_status,
+        "created_at": "2026-11-28T12:00:00Z",
+        "status_url": "/documents/existing-id",
+    }
+    upstream_body = json.dumps(ticket, separators=(",", ":")).encode()
+    captured = {"count": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["count"] += 1
+        return httpx.Response(
+            200,
+            content=upstream_body,
+            headers={
+                "Content-Type": "application/json",
+                "Location": "/documents/existing-id",
+            },
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.post(
+            "/documents/",
+            files={"file": ("document.pdf", b"%PDF-1.4 fake", "application/pdf")},
+        )
+
+    assert response.status_code == 200
+    assert response.content == upstream_body
+    assert response.json() == ticket
+    assert set(response.json()) == {
+        "document_id",
+        "status",
+        "created_at",
+        "status_url",
+    }
+    assert response.headers["location"] == "/documents/existing-id"
+    assert response.headers["content-type"] == "application/json"
+    assert captured["count"] == 1
+
+
+def test_post_openapi_documents_async_receipt_contract():
+    operation = app.openapi()["paths"]["/documents/"]["post"]
+    responses = operation["responses"]
+    expected_properties = {
+        "document_id",
+        "status",
+        "created_at",
+        "status_url",
+    }
+
+    assert operation["responses"]["202"]["description"]
+    assert operation["responses"]["200"]["description"]
+    assert "201" not in responses
+    for code in ("200", "202"):
+        response = responses[code]
+        schema = response["content"]["application/json"]["schema"]
+        assert set(schema["properties"]) == expected_properties
+        assert set(schema["required"]) == expected_properties
+        assert schema["additionalProperties"] is False
+        assert "Location" in response["headers"]
 
 
 # ---------------------------------------------------------------------------
@@ -325,10 +420,22 @@ def test_multipart_preserved(monkeypatch: pytest.MonkeyPatch):
     captured: dict[str, Any] = {}
 
     async def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
         captured["path"] = request.url.path
         captured["content_type"] = request.headers.get("content-type")
         captured["body"] = request.content
-        return httpx.Response(201, json={"id": "abc"}, request=request)
+        captured["count"] = captured.get("count", 0) + 1
+        return httpx.Response(
+            202,
+            json={
+                "document_id": "abc",
+                "status": "pending",
+                "created_at": "2026-11-28T12:00:00Z",
+                "status_url": "/documents/abc",
+            },
+            headers={"Location": "/documents/abc"},
+            request=request,
+        )
 
     _install_client(monkeypatch, handler)
     with TestClient(app) as tc:
@@ -336,10 +443,15 @@ def test_multipart_preserved(monkeypatch: pytest.MonkeyPatch):
             "/documents/",
             files={"file": ("mi-doc.pdf", b"%PDF-1.4 contenido", "application/pdf")},
         )
-    assert response.status_code == 201
+    assert response.status_code == 202
+    assert captured["method"] == "POST"
     assert captured["path"] == "/documents/"
     assert captured["content_type"].startswith("multipart/form-data")
+    assert b'name="file"' in captured["body"]
+    assert b"mi-doc.pdf" in captured["body"]
+    assert b"application/pdf" in captured["body"]
     assert b"%PDF-1.4 contenido" in captured["body"]
+    assert captured["count"] == 1
 
 
 # ---------------------------------------------------------------------------
