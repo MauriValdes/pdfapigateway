@@ -57,6 +57,20 @@ async def test_client_base_url_and_timeout():
 
 
 @pytest.mark.asyncio
+async def test_default_ms3_timeout_is_40_seconds():
+    configured_default = Settings.model_fields["MS3_TIMEOUT"].default
+    assert configured_default == 40
+
+    settings = Settings(_env_file=None, MS3_TIMEOUT=configured_default)
+    client = _make_client(timeout=settings.MS3_TIMEOUT)
+    assert client.client.timeout.connect == 40.0
+    assert client.client.timeout.read == 40.0
+    assert client.client.timeout.write == 40.0
+    assert client.client.timeout.pool == 40.0
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_proxy_get():
     transport = httpx.MockTransport(_handler_factory(200, {"ok": True}))
     client = _make_client(transport)
@@ -206,6 +220,31 @@ async def test_timeout_error_raises_ms3_timeout_error():
     client = _make_client(transport)
     with pytest.raises(MS3TimeoutError):
         await client.proxy_request("GET", "/documents/")
+    await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ConnectError("DNS resolution failed"),
+        httpx.ReadError("protocol failure"),
+        httpx.WriteError("transport write failed"),
+        httpx.RemoteProtocolError("invalid response"),
+    ],
+)
+async def test_request_errors_are_wrapped_without_retry(error: httpx.RequestError):
+    calls = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        raise error
+
+    client = _make_client(httpx.MockTransport(handler))
+    with pytest.raises(MS3ClientError) as captured:
+        await client.proxy_request("GET", "/documents/")
+    assert len(calls) == 1
+    assert str(error) not in str(captured.value)
     await client.aclose()
 
 

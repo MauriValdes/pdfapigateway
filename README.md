@@ -7,13 +7,11 @@ externos de la arquitectura de microservicios de gestión de documentos PDF.
 Recibe las solicitudes y las deriva al microservicio correspondiente
 (actualmente MS3 – PDF CRUD Service), devolviendo las respuestas al cliente.
 
-Los cinco endpoints proxy hacia MS3 ya están implementados:
+Los tres endpoints públicos de documentos proxy hacia MS3:
 
-- POST `/documents/` — crear/subir documento
+- POST `/documents/` — recibir documento para procesamiento asíncrono
 - GET `/documents` — listar documentos
 - GET `/documents/{document_id}` — consultar documento
-- PATCH `/documents/{document_id}` — actualizar documento
-- DELETE `/documents/{document_id}` — eliminar documento
 
 Además expone `GET /` (información del servicio) y `GET /health` (healthcheck).
 
@@ -28,34 +26,30 @@ Responsabilidades
 - Eliminar cabeceras hop-by-hop (RFC 7230) antes de reenviar solicitudes y respuestas.
 - No implementar lógica de negocio propia (eso corresponde a MS2 y MS3).
 - No conectarse directamente a MongoDB.
-- No invocar directamente a MS2 para el flujo normal de gestión de documentos
-  (MS3 es quien orquesta la extracción con MS2).
+- No invocar directamente a MS2; MS1 solo deriva la recepción a MS3.
 
 Arquitectura
 ------------
-El flujo de procesamiento es síncrono:
+La recepción es asíncrona: MS1 deriva el archivo a MS3 y devuelve el ticket
+cuando MS3 confirma la recepción. El resultado se consulta posteriormente.
 
 ```
 Cliente → MS1 (API Gateway)
                 │
                 │ HTTP proxy (httpx) — solo llama a MS3
                 ▼
-          MS3 (PDF CRUD Service)
-                │
-                ├─ HTTP (síncrono) → MS2 (extracción de texto PDF)
-                │                      MS2 es stateless y no usa MongoDB
-                │
-                └─ MongoDB (persistencia de documentos)
-                   Solo MS3 alcanza a MongoDB (vía db_net, red internal)
+                   MS3 (PDF CRUD Service)
+                         │
+                         └─ MongoDB + GridFS (recepción durable)
+                            Solo MS3 alcanza a MongoDB
 ```
 
 Relaciones entre servicios:
 
 - **MS1 → MS3**: MS1 reenvía todas las solicitudes de documentos a MS3
   mediante `MS3_URL=http://crud-service:8000` (dentro de Docker).
-- **MS3 → MS2**: MS3 invoca a MS2 para extraer texto de PDF mediante
-  `EXTRACT_SERVICE_URL=http://extract-service:8000` (flujo síncrono dentro
-  del procesamiento).
+- **Procesamiento posterior**: el worker aún no está activado; MS1 no espera
+  la extracción durante la recepción.
 - **MS3 → MongoDB**: MS3 persiste documentos en MongoDB mediante `MONGO_URL`.
   Solo MS3 alcanza a MongoDB.
 - **MS2 → (nada)**: MS2 es stateless, no utiliza MongoDB ni llama a ningún
@@ -68,10 +62,12 @@ conectividad de red técnicamente posible entre ellos. Sin embargo, MS1 **no
 implementa llamadas directas a MS2**: todas las operaciones de documentos se
 derivan a MS3.
 
-Integración actual
-------------------
-La integración entre MS1, MS2 y MS3 es **síncrona**. No hay colas de mensajes
-ni procesamiento en segundo plano implementado.
+Recepción actual
+----------------
+La recepción del PDF es asíncrona respecto de su extracción: MS3 persiste el
+archivo y devuelve un ticket. El cliente consulta el estado mediante
+`GET /documents/{document_id}`. El worker todavía no está activado, por lo que
+esta descripción no implica que la extracción en segundo plano esté operativa.
 
 Responsabilidades por microservicio
 -----------------------------------
@@ -79,8 +75,9 @@ Responsabilidades por microservicio
   hacia MS3. No contiene lógica de negocio ni acceso a base de datos.
 - **MS2 (pdfextractext)**: extracción de texto de PDF. Stateless, sin base de
   datos, expone `POST /extract`.
-- **MS3 (pdfcrudservice)**: CRUD de documentos, persistencia en MongoDB y
-  coordinación del procesamiento síncrono con MS2.
+- **MS3 (pdfcrudservice)**: validación y recepción durable de documentos,
+  persistencia en MongoDB/GridFS y autoridad sobre la deduplicación. La
+  extracción no se ejecuta durante el POST.
 
 Tecnologías
 -----------
@@ -120,64 +117,101 @@ Endpoints
 |--------|------|-------------|--------------|
 | GET | `/` | Información del servicio | No (propio de MS1) |
 | GET | `/health` | Healthcheck básico de MS1 | No (propio de MS1) |
-| POST | `/documents/` | Crear/subir documento | `POST /documents/` |
+| POST | `/documents/` | Recibir documento | `POST /documents/` |
 | GET | `/documents` | Listar documentos | `GET /documents` |
 | GET | `/documents/{document_id}` | Consultar documento | `GET /documents/{id}` |
-| PATCH | `/documents/{document_id}` | Actualizar documento parcialmente | `PATCH /documents/{id}` |
-| DELETE | `/documents/{document_id}` | Eliminar documento | `DELETE /documents/{id}` |
 
 ### Detalle de operaciones proxy
 
-**POST `/documents/`** — Crear/subir documento
+**POST `/documents/`** — Recibir documento
 - Cuerpo: `multipart/form-data` con campo `file` (archivo PDF).
 - Deriva a: `POST /documents/` de MS3.
-- Códigos de estado propagados desde MS3: `201` (creado), `400` (archivo no PDF o vacío), `413` (archivo demasiado grande), `500` (error interno de MS3).
+- `202 Accepted`: recepción nueva o recuperación exitosa.
+- `200 OK`: documento existente identificado mediante checksum.
+- Ambas respuestas devuelven un ticket con `document_id`, `status`,
+  `created_at` y `status_url`. El encabezado `Location` contiene la ruta de
+  consulta anunciada, por ejemplo `/documents/507f1f77bcf86cd799439011`.
+- El cliente consulta posteriormente el estado con
+  `GET /documents/{document_id}`; el POST no espera la extracción.
+- MS1 conserva el status, cuerpo y encabezados de respuesta de MS3.
 - Ejemplo con curl (PowerShell):
   ```powershell
   Invoke-RestMethod -Uri "http://localhost:8080/documents/" -Method Post -Form @{ file = Get-Item ".\document.pdf" }
   ```
 
+Ejemplo de ticket:
+
+```json
+{
+  "document_id": "507f1f77bcf86cd799439011",
+  "status": "pending",
+  "created_at": "2026-11-28T12:00:00Z",
+  "status_url": "/documents/507f1f77bcf86cd799439011"
+}
+```
+
+`Location: /documents/507f1f77bcf86cd799439011`
+
 **GET `/documents`** — Listar documentos
-- Deriva a: `GET /documents` de MS3.
-- Códigos de estado propagados: `200` (éxito), `500` (error interno de MS3).
+- Ruta pública y upstream canónica: `GET /documents` (sin barra final).
+- Devuelve la lista de representaciones públicas en el orden enviado por MS3;
+  una colección vacía se devuelve como `[]`.
+- MS1 conserva el cuerpo, status y `Content-Type` de MS3.
 - Ejemplo con curl (PowerShell):
   ```powershell
   Invoke-RestMethod -Uri "http://localhost:8080/documents" -Method Get
   ```
 
 **GET `/documents/{document_id}`** — Consultar documento
-- Deriva a: `GET /documents/{id}` de MS3.
-- Códigos de estado propagados: `200` (encontrado), `404` (no encontrado), `500` (error interno de MS3).
+- Ruta pública y upstream canónica: `GET /documents/{document_id}`.
+- La ruta anunciada por `status_url` y `Location` se puede solicitar
+  directamente a MS1; para el ejemplo anterior:
+  `GET /documents/507f1f77bcf86cd799439011`.
+- MS1 conserva literalmente el status, los bytes del cuerpo y `Content-Type`;
+  la representación pública y la protección de campos internos son
+  responsabilidad de MS3.
+- Cada documento contiene exactamente: `id`, `filename`, `checksum`,
+  `size_bytes`, `status`, `content`, `page_count`, `error_message`,
+  `created_at` y `updated_at`.
+- Estados oficiales: `uploading`, `pending`, `processing`, `completed` y
+  `failed`. Los estados históricos desconocidos se conservan tal como los
+  devuelve MS3.
+- Para `uploading`, `pending` y `processing`, `content`, `page_count` y
+  `error_message` son `null`. Para `completed`, `error_message` es `null`;
+  para `failed`, `content` y `page_count` son `null` y MS3 devuelve un mensaje
+  público seguro. En estados desconocidos, esos tres campos son `null`.
 
-**PATCH `/documents/{document_id}`** — Actualizar documento parcialmente
-- Cuerpo: JSON con los campos a actualizar (status, content, page_count, error_message).
-- Deriva a: `PATCH /documents/{id}` de MS3.
-- Códigos de estado propagados: `200` (actualizado), `404` (no encontrado), `500` (error interno de MS3).
+### Métodos de modificación no disponibles
 
-**DELETE `/documents/{document_id}`** — Eliminar documento
-- Deriva a: `DELETE /documents/{id}` de MS3.
-- Códigos de estado propagados: `204` (eliminado, sin cuerpo), `404` (no encontrado), `500` (error interno de MS3).
+`PATCH /documents/{document_id}` y `DELETE /documents/{document_id}` responden
+`405 Method Not Allowed` mediante el enrutamiento local de MS1. No se reenvían
+a MS3, independientemente del identificador o del cuerpo de la solicitud.
 
 ### Diferencia entre rutas `/documents` y `/documents/`
 
+- `POST /documents/` (con slash final) se usa para recibir un documento.
 - `GET /documents` (sin slash final) se usa para listar documentos.
-- `POST /documents/` (con slash final) se usa para crear un documento.
+- `GET /documents/{document_id}` se usa para consultar un documento.
 
-Esta distinción se mantiene exactamente como está implementada en MS3 y replicada en MS1. No modificar rutas ni contratos.
+Estas formas canónicas se mantienen como están implementadas en MS3 y
+replicadas en MS1. Utilizarlas evita redirecciones por normalización de slash.
 
 ### Propagación de errores y cabeceras
 
-- Las respuestas de MS3 (código de estado, cuerpo y Content-Type) se propagan tal cual al cliente, incluidos los errores `4xx` y `5xx`.
-- Errores de conexión con MS3 (`httpx.ConnectError`) se convierten en **HTTP 502 Bad Gateway** con detalle "No se pudo conectar con el servicio de documentos".
-- Timeouts de MS3 (`httpx.TimeoutException`) se convierten en **HTTP 504 Gateway Timeout** con detalle "El servicio de documentos no respondió a tiempo".
-- Las cabeceras hop-by-hop (`connection`, `keep-alive`, `proxy-authenticate`, `proxy-authorization`, `te`, `trailer`, `transfer-encoding`, `upgrade`) se eliminan antes de reenviar la solicitud a MS3 y antes de devolver la respuesta al cliente. También se eliminan `host` y `content-length`.
+- MS1 devuelve sin reinterpretar las respuestas HTTP recibidas de MS3, incluidos status, bytes del cuerpo y `Content-Type`; esto incluye errores como `400`, `404`, `405`, `413`, `422`, `429`, `500`, `502`, `503` y `504`. Un `405` de MS3 es distinto del rechazo local de `PATCH`/`DELETE`. MS1 no aplica una política propia de saneamiento al cuerpo de MS3.
+- Los errores de comunicación que impiden recibir una respuesta se generan en MS1: un error de conexión (`httpx.ConnectError`, incluido un fallo de resolución/conexión) produce **502 Bad Gateway**; otros errores de solicitud/protocolo producen **502** genérico; un timeout HTTPX produce **504 Gateway Timeout**. Los detalles públicos de MS1 son genéricos y no incluyen la excepción HTTPX.
+- `503 Service Unavailable` es una respuesta HTTP recibida de MS3 (por ejemplo, servicio o base de datos no disponible) y se propaga como respuesta upstream; no es la clasificación usada por MS1 para una conexión fallida. `502` generado por MS1 indica que no obtuvo una respuesta válida por un fallo de transporte. `504` generado por MS1 indica que HTTPX agotó el timeout aplicable.
+- `MS3_TIMEOUT` configura el timeout HTTPX de cada llamada y vale `40` segundos por defecto. HTTPX aplica este valor a sus fases de conexión, lectura, escritura y espera de pool; no constituye necesariamente un límite absoluto de duración total si hay actividad de lectura que no excede el timeout entre operaciones.
+- MS1 no reintenta automáticamente solicitudes ni respuestas HTTP de error. En particular, un timeout durante `POST` deja incierto el resultado: MS3 podría haber persistido el PDF aunque la respuesta no llegara a MS1. Si el cliente decide reenviar manualmente el mismo PDF, MS3 calcula el checksum y puede devolver el ticket del documento ya existente; MS1 no realiza consultas compensatorias ni deduplicación propia.
+- Se eliminan las cabeceras hop-by-hop conocidas y las adicionales anunciadas por `Connection`. En solicitudes entrantes también se descartan `Host` y `Content-Length`; HTTPX genera el framing y el `Content-Length` correcto para el multipart reenviado. En respuestas se omiten `Content-Length` y datos de transporte para que el servidor genere el framing de salida. Se conservan encabezados end-to-end como `Content-Type`, `Location` y `Retry-After` sin reinterpretar sus valores.
+- MS1 conserva las respuestas legítimas recibidas; no puede garantizar que un upstream defectuoso o comprometido no envíe cuerpos inseguros. La generación y sanitización de errores públicos de MS3 corresponde a MS3.
 
 Variables de entorno
 --------------------
 | Variable | Valor por defecto (ejemplo) | Descripción | Obligatoria |
 |----------|----------------------------|-------------|-------------|
 | `MS3_URL` | `http://localhost:8001` | URL base de MS3 (solo la base, sin `/documents`) | No |
-| `MS3_TIMEOUT` | `40` | Timeout (s) para llamadas a MS3. Debe ser mayor que `EXTRACT_SERVICE_TIMEOUT` de MS3 (30s) | No |
+| `MS3_TIMEOUT` | `40` | Timeout HTTPX por fase de comunicación para llamadas a MS3; no necesariamente límite total de pared | No |
 | `LOG_LEVEL` | `INFO` | Nivel de logging (DEBUG, INFO, WARNING, ERROR, CRITICAL) | No |
 
 El listener de MS1 usa el puerto interno `8000`. En el Compose integrado, el

@@ -16,7 +16,6 @@ idéntico al enfoque de MS3.
 """
 
 import logging
-from typing import Any
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
@@ -45,23 +44,64 @@ _HOP_BY_HOP_HEADERS = {
     "upgrade",
 }
 
+_RECEIPT_OPENAPI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "document_id": {"type": "string"},
+        "status": {
+            "type": "string",
+            "enum": ["uploading", "pending", "processing", "completed", "failed"],
+        },
+        "created_at": {"type": "string", "format": "date-time"},
+        "status_url": {"type": "string"},
+    },
+    "required": ["document_id", "status", "created_at", "status_url"],
+    "additionalProperties": False,
+}
 
-def _clean_forward_headers(headers: dict[str, str]) -> dict[str, str]:
+
+def _connection_header_tokens(
+    headers: dict[str, str], connection_values: list[str] | None = None
+) -> set[str]:
+    """Obtiene los nombres de headers hop-by-hop anunciados por Connection."""
+    tokens = {
+        token.strip().lower()
+        for key, value in headers.items()
+        if key.lower() == "connection"
+        for token in value.split(",")
+        if token.strip()
+    }
+    tokens.update(
+        token.strip().lower()
+        for value in connection_values or []
+        for token in value.split(",")
+        if token.strip()
+    )
+    return tokens
+
+
+def _clean_forward_headers(
+    headers: dict[str, str], connection_values: list[str] | None = None
+) -> dict[str, str]:
     """Elimina cabeceras de transporte y de host antes de reenviar a MS3."""
+    connection_tokens = _connection_header_tokens(headers, connection_values)
     return {
         key: value
         for key, value in headers.items()
         if key.lower() not in _HOP_BY_HOP_HEADERS
+        and key.lower() not in connection_tokens
         and key.lower() not in {"host", "content-length"}
     }
 
 
 def _clean_response_headers(headers: dict[str, str]) -> dict[str, str]:
     """Elimina cabeceras de transporte antes de devolver al cliente."""
+    connection_tokens = _connection_header_tokens(headers)
     return {
         key: value
         for key, value in headers.items()
         if key.lower() not in _HOP_BY_HOP_HEADERS
+        and key.lower() not in connection_tokens
         and key.lower() != "content-length"
     }
 
@@ -101,12 +141,39 @@ def _raise_transport_error(exc: MS3ClientError) -> None:
 
 @router.post(
     "/",
-    status_code=status.HTTP_201_CREATED,
-    summary="Subir y registrar un PDF",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Recibir un PDF para procesamiento asíncrono",
     description=(
         "Recibe un archivo PDF en multipart/form-data (campo 'file') y lo "
-        "deriva a MS3 para su registro y extracción de texto."
+        "deriva a MS3. MS3 responde con un ticket de recepción; el resultado "
+        "se consulta posteriormente mediante status_url."
     ),
+    responses={
+        status.HTTP_200_OK: {
+            "description": "Checksum duplicado; se devuelve el ticket del documento existente.",
+            "content": {
+                "application/json": {"schema": _RECEIPT_OPENAPI_SCHEMA}
+            },
+            "headers": {
+                "Location": {
+                    "description": "Ruta relativa para consultar el documento.",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+        status.HTTP_202_ACCEPTED: {
+            "description": "Recepción nueva o recuperación exitosa.",
+            "content": {
+                "application/json": {"schema": _RECEIPT_OPENAPI_SCHEMA}
+            },
+            "headers": {
+                "Location": {
+                    "description": "Ruta relativa para consultar el documento.",
+                    "schema": {"type": "string"},
+                }
+            },
+        },
+    },
 )
 async def upload_pdf(request: Request, file: UploadFile = File(...)):
     client: MS3Client = get_ms3_client()
@@ -121,13 +188,14 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         response = await client.proxy_request(
             "POST",
             "/documents/",
-            headers=_clean_forward_headers(dict(request.headers)),
+            headers=_clean_forward_headers(
+                dict(request.headers), request.headers.getlist("connection")
+            ),
             files=files,
         )
     except MS3ClientError as exc:
         _raise_transport_error(exc)
     return _forward_response(response)
-
 
 @router.get(
     "",
@@ -157,45 +225,9 @@ async def get_document(document_id: str, request: Request):
         response = await client.proxy_request(
             "GET",
             f"/documents/{document_id}",
-            headers=_clean_forward_headers(dict(request.headers)),
-        )
-    except MS3ClientError as exc:
-        _raise_transport_error(exc)
-    return _forward_response(response)
-
-
-@router.patch(
-    "/{document_id}",
-    summary="Actualizar un documento parcialmente",
-    description="Envía los campos a actualizar (JSON) a MS3 sin modificar su estructura.",
-)
-async def update_document(document_id: str, request: Request):
-    client: MS3Client = get_ms3_client()
-    body = await request.json()
-    try:
-        response = await client.proxy_request(
-            "PATCH",
-            f"/documents/{document_id}",
-            json=body,
-            headers=_clean_forward_headers(dict(request.headers)),
-        )
-    except MS3ClientError as exc:
-        _raise_transport_error(exc)
-    return _forward_response(response)
-
-
-@router.delete(
-    "/{document_id}",
-    summary="Eliminar un documento",
-    description="Elimina el documento identificado por document_id (204 sin cuerpo).",
-)
-async def delete_document(document_id: str, request: Request):
-    client: MS3Client = get_ms3_client()
-    try:
-        response = await client.proxy_request(
-            "DELETE",
-            f"/documents/{document_id}",
-            headers=_clean_forward_headers(dict(request.headers)),
+            headers=_clean_forward_headers(
+                dict(request.headers), request.headers.getlist("connection")
+            ),
         )
     except MS3ClientError as exc:
         _raise_transport_error(exc)
