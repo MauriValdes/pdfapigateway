@@ -6,6 +6,8 @@ inyectar un cliente con MockTransport, evitando tocar el estado global
 del ciclo de vida de FastAPI.
 """
 
+from email import policy
+from email.parser import BytesParser
 from typing import Any
 
 import httpx
@@ -924,6 +926,17 @@ def test_query_parameters_preserved(monkeypatch: pytest.MonkeyPatch):
 
 def test_multipart_preserved(monkeypatch: pytest.MonkeyPatch):
     captured: dict[str, Any] = {}
+    incoming_boundary = "gateway-test-boundary-49c2"
+    pdf_bytes = b"%PDF-1.4\n% Small multipart regression fixture\n%%EOF\n"
+    incoming_body = (
+        (
+            f"--{incoming_boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="mi-doc.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+        ).encode()
+        + pdf_bytes
+        + f"\r\n--{incoming_boundary}--\r\n".encode()
+    )
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured["method"] = request.method
@@ -947,16 +960,52 @@ def test_multipart_preserved(monkeypatch: pytest.MonkeyPatch):
     with TestClient(app) as tc:
         response = tc.post(
             "/documents/",
-            files={"file": ("mi-doc.pdf", b"%PDF-1.4 contenido", "application/pdf")},
+            content=incoming_body,
+            headers={
+                "Content-Type": (
+                    f"multipart/form-data; boundary={incoming_boundary}"
+                )
+            },
         )
     assert response.status_code == 202
     assert captured["method"] == "POST"
     assert captured["path"] == "/documents/"
-    assert captured["content_type"].startswith("multipart/form-data")
-    assert b'name="file"' in captured["body"]
-    assert b"mi-doc.pdf" in captured["body"]
-    assert b"application/pdf" in captured["body"]
-    assert b"%PDF-1.4 contenido" in captured["body"]
+
+    content_type = captured["content_type"]
+    body = captured["body"]
+    assert content_type.startswith("multipart/form-data")
+
+    message = BytesParser(policy=policy.default).parsebytes(
+        b"Content-Type: "
+        + content_type.encode("ascii")
+        + b"\r\nMIME-Version: 1.0\r\n\r\n"
+        + body
+    )
+    assert message.is_multipart()
+    boundary = message.get_boundary()
+    assert boundary
+    delimiter_lines = [
+        line for line in body.split(b"\r\n") if line.startswith(b"--")
+    ]
+    assert delimiter_lines == [
+        f"--{boundary}".encode(),
+        f"--{boundary}--".encode(),
+    ]
+
+    parts = list(message.iter_parts())
+    assert len(parts) == 1
+    file_part = parts[0]
+    assert file_part.get_content_disposition() == "form-data"
+    assert file_part.get_param("name", header="content-disposition") == "file"
+    assert file_part.get_filename() == "mi-doc.pdf"
+    assert file_part.get_content_type() == "application/pdf"
+    assert file_part.get_payload(decode=True) == pdf_bytes
+
+    # Conservar comprobaciones de que el contenido del archivo se reenvía.
+    assert b'name="file"' in body
+    assert b"mi-doc.pdf" in body
+    assert b"application/pdf" in body
+    assert pdf_bytes in body
     assert captured["count"] == 1
 
 
