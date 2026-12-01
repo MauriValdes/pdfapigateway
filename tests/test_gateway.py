@@ -85,6 +85,54 @@ def test_client(monkeypatch: pytest.MonkeyPatch):
     return TestClient(app)
 
 
+@pytest.mark.parametrize(
+    "incoming_headers",
+    [
+        [],
+        [("X-Correlation-ID", " \trequest-valid\t ")],
+        [("X-Correlation-ID", "invalid value")],
+        [("X-Correlation-ID", "rejected-secret-a"), ("x-correlation-id", "rejected-secret-b")],
+    ],
+)
+def test_correlation_is_normalized_forwarded_once_and_restored_over_ms3_response(
+    monkeypatch: pytest.MonkeyPatch, incoming_headers
+):
+    captured = {}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured["correlation_values"] = request.headers.get_list(
+            "x-correlation-id"
+        )
+        return httpx.Response(
+            200,
+            json=[],
+            headers={"X-Correlation-ID": "ms3-must-not-win"},
+            request=request,
+        )
+
+    _install_client(monkeypatch, handler)
+    with TestClient(app) as tc:
+        response = tc.get("/documents", headers=incoming_headers)
+
+    assert response.status_code == 200
+    assert len(captured["correlation_values"]) == 1
+    effective_id = captured["correlation_values"][0]
+    assert response.headers.get_list("x-correlation-id") == [effective_id]
+    if incoming_headers == [("X-Correlation-ID", " \trequest-valid\t ")]:
+        assert effective_id == "request-valid"
+    else:
+        assert len(effective_id) == 36
+        assert effective_id[14] == "4"
+        assert effective_id[19] in "89ab"
+
+
+def test_local_http_errors_also_return_effective_correlation():
+    with TestClient(app) as tc:
+        response = tc.get("/not-a-route", headers={"X-Correlation-ID": "route-error-id"})
+    assert response.status_code == 404
+    assert response.headers.get_list("x-correlation-id") == ["route-error-id"]
+
+
 # ---------------------------------------------------------------------------
 # 1. POST PDF nuevo -> ticket 202 propagado sin modificaciones
 # ---------------------------------------------------------------------------
