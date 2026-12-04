@@ -17,6 +17,9 @@ RUN uv sync --frozen --no-cache --no-dev --no-install-project
 # 6. Copiamos todo el código fuente
 COPY src/ ./src/
 
+# The gateway is read-only at runtime and does not require a privileged UID.
+USER 10001:10001
+
 # 7. Exponemos el puerto donde corre FastAPI
 EXPOSE 8000
 
