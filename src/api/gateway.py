@@ -20,6 +20,10 @@ import logging
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response
 
+from src.core.request_correlation import (
+    correlation_id_hash,
+    get_correlation_id,
+)
 from src.services.ms3_client import (
     MS3Client,
     MS3ClientError,
@@ -108,12 +112,39 @@ def _clean_response_headers(headers: dict[str, str]) -> dict[str, str]:
 
 def _forward_response(response) -> Response:
     """Construye una respuesta de FastAPI preservando código, cuerpo y Content-Type."""
+    upstream_ids = response.headers.get_list("x-correlation-id")
+    effective_id = get_correlation_id()
+    if effective_id is not None and upstream_ids != [effective_id]:
+        logger.warning(
+            "MS3 correlation response differed from the gateway request",
+            extra={
+                "event": "ms3.protocol.correlation_mismatch",
+                "correlation_id_hash": correlation_id_hash(effective_id),
+                "http_status": response.status_code,
+                "upstream_correlation_header_count": len(upstream_ids),
+            },
+        )
     return Response(
         content=response.content,
         status_code=response.status_code,
         headers=_clean_response_headers(dict(response.headers)),
         media_type=response.headers.get("content-type"),
     )
+
+
+def _forward_request_headers(
+    headers: dict[str, str] | None = None,
+    connection_values: list[str] | None = None,
+) -> dict[str, str]:
+    """Forward clean headers with exactly the effective request correlation."""
+    forwarded = _clean_forward_headers(headers or {}, connection_values)
+    for key in tuple(forwarded):
+        if key.lower() == "x-correlation-id":
+            del forwarded[key]
+    effective_id = get_correlation_id()
+    if effective_id is not None:
+        forwarded["X-Correlation-ID"] = effective_id
+    return forwarded
 
 
 def _raise_transport_error(exc: MS3ClientError) -> None:
@@ -188,7 +219,7 @@ async def upload_pdf(request: Request, file: UploadFile = File(...)):
         response = await client.proxy_request(
             "POST",
             "/documents/",
-            headers=_clean_forward_headers(
+            headers=_forward_request_headers(
                 dict(request.headers), request.headers.getlist("connection")
             ),
             files=files,
@@ -208,6 +239,7 @@ async def list_documents():
         response = await client.proxy_request(
             "GET",
             "/documents",
+            headers=_forward_request_headers(),
         )
     except MS3ClientError as exc:
         _raise_transport_error(exc)
@@ -225,7 +257,7 @@ async def get_document(document_id: str, request: Request):
         response = await client.proxy_request(
             "GET",
             f"/documents/{document_id}",
-            headers=_clean_forward_headers(
+            headers=_forward_request_headers(
                 dict(request.headers), request.headers.getlist("connection")
             ),
         )
