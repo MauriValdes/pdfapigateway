@@ -8,7 +8,7 @@ del ciclo de vida de FastAPI.
 
 from email import policy
 from email.parser import BytesParser
-from typing import Any
+from typing import Any, Optional
 
 import httpx
 import json
